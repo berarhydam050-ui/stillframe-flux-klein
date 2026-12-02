@@ -4,18 +4,21 @@ Two-tier image generation for Telegram Mini App (Stillframe):
 
 | Tier | Model | Steps | Access |
 |------|-------|-------|--------|
-| **Free** | `flux-3-image-klein` (distilled) | 4–8 | Must watch Monetag rewarded ad first |
-| **Paid** | `flux-3-image-klein-base` | 50 | Credits / Telegram Stars |
+| **Free** | `flux-3-image-klein` (distilled) | 4 | Must watch Monetag rewarded ad first |
+| **Paid** | `flux-3-image-klein-base` | 50 | Protected by optional API secret + rate limit |
 
-Both modes live in the **same Modal app**. Users choose the quality/model in the Mini App UI.
+Both modes live in the **same Modal app**.
 
-## Features
+## Security highlights (already in code)
 
-- Single Modal app, two quality levels
-- Strict ad-gating for free tier via Monetag Postbacks (`ymid` + `reward_event_type=valued`)
-- Reference images, aspect ratios, styles supported on paid tier
-- Clean stats + pending job tracking
-- Ready for GitHub + `modal deploy`
+- Monetag postback uses **constant-time** secret comparison
+- Free tier requires a real Monetag `valued` postback + one-time `ymid` (expires in 10 min)
+- Per-user **rate limits** (free 3 / paid 8 per minute)
+- Prompt length + image size clamps
+- Job status endpoint returns only safe fields
+- Error responses are generic (no stack traces / internal paths)
+- `MONETAG_POSTBACK_SECRET` has **no usable default** – postbacks are rejected until you set it
+- Optional `STILLFRAME_API_SECRET` for paid generation
 
 ## Quick Start
 
@@ -23,21 +26,24 @@ Both modes live in the **same Modal app**. Users choose the quality/model in the
 
 ```bash
 pip install modal
-modal setup          # login to your Modal account
+modal setup
 ```
 
-Create a Hugging Face secret (the models are gated):
+Create Hugging Face secret (models are gated):
 
 ```bash
 modal secret create huggingface HF_TOKEN=hf_xxxxxxxx
 ```
 
-### 2. Configure
+### 2. Required secrets (do not skip)
 
-Edit `src/config.py` or set environment variables / Modal secrets:
+```bash
+# Strong random string – put the same value in Monetag postback URL
+modal secret create monetag MONETAG_POSTBACK_SECRET=$(openssl rand -hex 32)
 
-- `MONETAG_POSTBACK_SECRET` – secret you put in Monetag postback URL
-- `APP_NAME` – change if you want (default: `stillframe-flux-klein`)
+# Optional but recommended – protects paid generations from open abuse
+modal secret create stillframe-api STILLFRAME_API_SECRET=$(openssl rand -hex 24)
+```
 
 ### 3. Deploy
 
@@ -46,78 +52,80 @@ cd stillframe-flux-klein
 modal deploy src/app.py
 ```
 
-After deploy you get URLs like:
+You will get URLs like:
 
-- Generation endpoint: `https://YOUR_WORKSPACE--stillframe-flux-klein-generate.modal.run`
-- Monetag Postback:   `https://YOUR_WORKSPACE--stillframe-flux-klein-monetag-postback.modal.run`
+- `https://YOUR_WORKSPACE--stillframe-flux-klein-generate.modal.run`
+- `https://YOUR_WORKSPACE--stillframe-flux-klein-monetag-postback.modal.run`
+- `https://YOUR_WORKSPACE--stillframe-flux-klein-health.modal.run`
 
-### 4. Monetag Setup
+### 4. Monetag Postback
 
-In Monetag dashboard → your zone → Postback URL:
+In Monetag → Zone → Postback URL:
 
 ```
 https://YOUR_WORKSPACE--stillframe-flux-klein-monetag-postback.modal.run?secret=YOUR_SECRET&ymid={ymid}&reward_event_type={reward_event_type}&event_type={event_type}&telegram_id={telegram_id}&request_var={request_var}&estimated_price={estimated_price}
 ```
 
-Use **Rewarded Interstitial** or **Rewarded Popup**.
+Use **Rewarded Interstitial** or **Rewarded Popup**. Only `reward_event_type=valued` grants a free generation.
 
-### 5. Frontend (Mini App)
+### 5. Frontend
 
-See `frontend/stillframe-integration.js` for the exact calls.
+Edit `frontend/stillframe-integration.js`:
 
----
+1. Set `MODAL_BASE` to your real workspace URL
+2. Set `MONETAG_SHOW` to your real Monetag function
+3. If you created `STILLFRAME_API_SECRET`, either:
+   - Put a short-lived proxy in front of `/generate` that adds the secret, **or**
+   - Temporarily set `STILLFRAME_API_SECRET` in the JS (visible to users – only acceptable while testing)
 
-## API Overview
+Then wire Free / Paid buttons as shown in the file.
 
-### Generate (POST)
+## API
+
+### POST generate
 
 ```json
 {
   "prompt": "a cinematic portrait of a fox in snow",
-  "mode": "free",          // "free" | "paid"
-  "steps": 4,              // optional override
+  "mode": "free",
   "width": 1024,
   "height": 1024,
-  "seed": 42,
   "telegram_user_id": 123456789,
-  "ymid": "user123_ad_abc", // required for free
-  "reference_images": []    // paid only
+  "ymid": "user123_ad_abc"
 }
 ```
 
-### Response
+Paid mode additionally expects `api_secret` when `STILLFRAME_API_SECRET` is configured.
 
-```json
-{
-  "job_id": "uuid",
-  "status": "queued" | "running" | "completed" | "failed",
-  "image_url": "...",      // when completed
-  "mode": "free",
-  "steps": 4
-}
-```
+### GET monetag_postback
 
----
+Query params from Monetag. Requires correct `secret`.
 
-## Cost Notes
+### GET status?job_id=...
 
-- Free (4-step distilled) is very cheap → good for ad-gated volume.
-- Paid (50-step base) is higher quality and higher cost → protect with Stars/credits.
+Returns only: status, mode, steps, timestamps.
 
-## File Structure
+### GET health
+
+App name, pending count, model names, default steps.
+
+## File structure
 
 ```
 stillframe-flux-klein/
 ├── README.md
 ├── src/
-│   ├── app.py              # Main Modal app
+│   ├── app.py
 │   ├── config.py
-│   └── models.py           # Pipeline loading helpers
+│   └── __init__.py
 ├── frontend/
 │   └── stillframe-integration.js
 └── .gitignore
 ```
 
----
+## Cost notes
+
+- Free (4-step distilled) is cheap → good for ad-gated volume.
+- Paid (50-step base on H100) is expensive → keep rate limits + API secret on.
 
 Made for RhydamBeraBot / Stillframe Mini App.
