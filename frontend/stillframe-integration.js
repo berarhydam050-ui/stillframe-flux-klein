@@ -5,6 +5,11 @@
  * - You already have Monetag SDK loaded (show_XXXX function)
  * - Telegram WebApp is available
  * - Your Modal endpoints are known
+ *
+ * Security:
+ * - Never put long-lived secrets that should stay server-side into this file
+ *   if the Mini App is publicly inspectable. Prefer a small proxy that holds
+ *   STILLFRAME_API_SECRET when you protect paid mode.
  */
 
 const MODAL_BASE = "https://YOUR_WORKSPACE--stillframe-flux-klein"; // ← change after deploy
@@ -14,35 +19,38 @@ const HEALTH_URL   = `${MODAL_BASE}-health.modal.run`;
 // Your Monetag show function name, e.g. show_1234567
 const MONETAG_SHOW = window.show_XXXX; // ← replace with real function
 
+// Optional: only if you set STILLFRAME_API_SECRET on Modal.
+// Prefer a backend proxy instead of hard-coding this value.
+const STILLFRAME_API_SECRET = ""; // leave empty until you decide how to protect paid gens
+
 /**
  * Generate a unique ymid for this ad attempt
  */
 function makeYmid(telegramUserId) {
-  return `${telegramUserId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${telegramUserId}_${Date.now()}_${rand}`;
 }
 
 /**
- * Call Monetag rewarded ad and wait for both frontend callback + server postback.
- * Returns the ymid that was granted.
+ * Call Monetag rewarded ad and wait for frontend callback.
+ * Server-side postback is the real source of truth for free generations.
  */
 async function watchRewardedAd(telegramUserId) {
   const ymid = makeYmid(telegramUserId);
 
   return new Promise((resolve, reject) => {
-    // Optional: preload
-    // MONETAG_SHOW({ type: "preload", ymid });
+    if (typeof MONETAG_SHOW !== "function") {
+      reject(new Error("Monetag SDK not loaded"));
+      return;
+    }
 
     MONETAG_SHOW({
-      type: "end",                 // or omit for default rewarded
+      type: "end",
       ymid: ymid,
       requestVar: "free_gen",
     })
       .then((result) => {
-        // Frontend callback – good signal but not enough alone
         console.log("Monetag frontend callback", result);
-        // We still rely on the server-side postback for security.
-        // Poll a tiny "is ymid ready?" endpoint or just proceed after short delay
-        // and let the generate endpoint reject if postback hasn't arrived yet.
         resolve(ymid);
       })
       .catch((err) => {
@@ -61,10 +69,16 @@ async function generateImage({
   width = 1024,
   height = 1024,
   seed = null,
-  steps = null,           // let backend choose defaults
+  steps = null,
 }) {
   const tg = window.Telegram?.WebApp;
   const telegramUserId = tg?.initDataUnsafe?.user?.id;
+
+  // Basic client-side sanitization (server still enforces limits)
+  prompt = String(prompt || "").trim().slice(0, 1200);
+  if (!prompt) {
+    throw new Error("Please enter a prompt");
+  }
 
   let ymid = null;
 
@@ -72,11 +86,9 @@ async function generateImage({
     if (!telegramUserId) {
       throw new Error("Telegram user not available");
     }
-    // 1. Force user to watch ad
     ymid = await watchRewardedAd(telegramUserId);
-
-    // Small buffer so postback can arrive (usually < 1-2s)
-    await new Promise((r) => setTimeout(r, 1500));
+    // Small buffer so postback can arrive
+    await new Promise((r) => setTimeout(r, 1800));
   }
 
   const body = {
@@ -87,8 +99,13 @@ async function generateImage({
     seed,
     steps,
     telegram_user_id: telegramUserId,
-    ymid,                     // only needed for free
+    ymid,
   };
+
+  // Only attach if you configured the secret and accept the trade-off
+  if (mode === "paid" && STILLFRAME_API_SECRET) {
+    body.api_secret = STILLFRAME_API_SECRET;
+  }
 
   const res = await fetch(GENERATE_URL, {
     method: "POST",
@@ -96,16 +113,26 @@ async function generateImage({
     body: JSON.stringify(body),
   });
 
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error("Invalid response from server");
+  }
 
   if (!res.ok) {
     if (data.code === "AD_REQUIRED") {
       throw new Error("Please finish watching the ad first.");
     }
+    if (data.code === "AD_EXPIRED") {
+      throw new Error("Ad reward expired. Please watch again.");
+    }
+    if (data.code === "RATE_LIMIT") {
+      throw new Error("Too many requests. Please wait a minute.");
+    }
     throw new Error(data.error || "Generation failed");
   }
 
-  // data.image_base64 is ready
   return data;
 }
 
@@ -120,31 +147,37 @@ function wireStillframeUI() {
   const statusEl = document.getElementById("status");
 
   async function handle(mode) {
-    const prompt = promptEl.value.trim();
+    const prompt = (promptEl?.value || "").trim();
     if (!prompt) {
-      statusEl.textContent = "Please enter a prompt";
+      if (statusEl) statusEl.textContent = "Please enter a prompt";
       return;
     }
 
-    freeBtn.disabled = true;
-    paidBtn.disabled = true;
-    statusEl.textContent = mode === "free"
-      ? "Watch the ad to unlock free generation…"
-      : "Generating high quality (50 steps)…";
+    if (freeBtn) freeBtn.disabled = true;
+    if (paidBtn) paidBtn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = mode === "free"
+        ? "Watch the ad to unlock free generation…"
+        : "Generating high quality (50 steps)…";
+    }
 
     try {
       const data = await generateImage({ prompt, mode });
 
-      // Show image
-      resultEl.src = `data:image/png;base64,${data.image_base64}`;
-      resultEl.style.display = "block";
-      statusEl.textContent = `Done! (${data.mode} · ${data.steps} steps)`;
+      if (resultEl && data.image_base64) {
+        // Use data URL; never inject raw HTML
+        resultEl.src = `data:image/png;base64,${data.image_base64}`;
+        resultEl.style.display = "block";
+      }
+      if (statusEl) {
+        statusEl.textContent = `Done! (${data.mode} · ${data.steps} steps)`;
+      }
     } catch (err) {
-      statusEl.textContent = err.message || "Something went wrong";
+      if (statusEl) statusEl.textContent = err.message || "Something went wrong";
       console.error(err);
     } finally {
-      freeBtn.disabled = false;
-      paidBtn.disabled = false;
+      if (freeBtn) freeBtn.disabled = false;
+      if (paidBtn) paidBtn.disabled = false;
     }
   }
 
@@ -152,12 +185,10 @@ function wireStillframeUI() {
   paidBtn?.addEventListener("click", () => handle("paid"));
 }
 
-// Auto-wire when DOM ready
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", wireStillframeUI);
 } else {
   wireStillframeUI();
 }
 
-// Export for manual use
 window.StillframeGenerate = generateImage;
